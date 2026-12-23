@@ -2304,7 +2304,12 @@ class MultiheadAttention(nn.Module, LoraLayer):
                     # merging in_proj (nn.Parameter)
                     # TODO: work with separate weights
                     delta_weight = self.get_delta_weight(active_adapter).to(orig_dtype)
-                    weight_merged = base_layer.in_proj_weight.data.detach() + delta_weight
+                    weight = base_layer.in_proj_weight
+                    if isinstance(weight, nn.Parameter):
+                        # Detach the base weight, but keep the graph of adapters merged in a previous iteration:
+                        # with multiple active adapters, the weight is a plain tensor after the first iteration.
+                        weight = weight.detach()
+                    weight_merged = weight + delta_weight
 
                     # unregister parameter implicitly and overwrite using merged weights; gradients are computed after
                     # forward and, thus, after unmerging (see forward()), therefore this is safe to do.
@@ -2313,7 +2318,10 @@ class MultiheadAttention(nn.Module, LoraLayer):
 
                     # merging out_proj (subclass of nn.Linear)
                     delta_weight = base_layer.out_proj.get_delta_weight(active_adapter).to(orig_dtype)
-                    weight_merged = base_layer.out_proj.weight.data.detach() + delta_weight
+                    weight = base_layer.out_proj.weight
+                    if isinstance(weight, nn.Parameter):
+                        weight = weight.detach()
+                    weight_merged = weight + delta_weight
                     # Call out_proj.merge to handle lora_bias if present and mark the adapter as merged. Don't use the
                     # merged weight though but the weight computed above.
                     base_layer.out_proj.merge(adapter_names=[active_adapter])
@@ -2345,8 +2353,16 @@ class MultiheadAttention(nn.Module, LoraLayer):
                 base_layer.register_parameter("in_proj_weight", nn.Parameter(old_weight, requires_grad=False))
 
         # out_proj
-        base_layer.out_proj.unmerge()
+        # out_proj.unmerge() subtracts the delta weight in place. The merged weight it would modify is the same
+        # tensor that autograd saved during forward, so mutating it here would make backward() use the unmerged
+        # weight and compute wrong gradients for the inputs and the in_proj adapter (see #4383). Unmerge a copy.
         out_proj_base = base_layer.out_proj.get_base_layer()
+        merged_weight = out_proj_base.weight
+        del out_proj_base.weight
+        out_proj_base.register_parameter(
+            "weight", nn.Parameter(merged_weight.data.clone(), requires_grad=False)
+        )
+        base_layer.out_proj.unmerge()
         old_weight = out_proj_base.weight.data
         del out_proj_base.weight
         out_proj_base.register_parameter("weight", nn.Parameter(old_weight, requires_grad=False))

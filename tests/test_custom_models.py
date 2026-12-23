@@ -5678,6 +5678,63 @@ class TestPeftCustomModel(PeftCommonTester):
         assert model.base_model.model.mha.base_layer.out_proj.base_layer.weight.requires_grad is True
         assert model.base_model.model.mha.base_layer.in_proj_weight.requires_grad is True
 
+    @pytest.mark.parametrize("num_adapters", [1, 2])
+    def test_mha_gradients_match_finite_differences(self, num_adapters):
+        # Regression test for #4383: forward() of LoRA MHA merges the out_proj weight and unmerges it in `finally`.
+        # Unmerging used to mutate the merged weight that autograd saved for backward, so the gradients of the input
+        # and of the in_proj adapter were computed with the unmerged weight. Merging a second adapter also detached
+        # the graph of the first one through `.data`.
+        class SmallMha(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mha = nn.MultiheadAttention(4, 2, batch_first=True)
+
+            def forward(self, x):
+                return self.mha(x, x, x)[0]
+
+        torch.manual_seed(0)
+        model = get_peft_model(
+            SmallMha().double(),
+            LoraConfig(target_modules=["mha"], init_lora_weights=False),
+        ).double()
+        if num_adapters > 1:
+            model.add_adapter("other", LoraConfig(target_modules=["mha"], init_lora_weights=False))
+            model.base_model.set_adapter(["default", "other"])
+        model.train()
+        model = model.to(self.torch_device)
+
+        x = torch.randn(2, 3, 4, dtype=torch.float64, device=self.torch_device, requires_grad=True)
+
+        def loss():
+            return model(x).pow(2).sum()
+
+        loss().backward()
+
+        mha = model.base_model.model.mha
+        params = [("input", x)]
+        for layer, layer_name in [(mha, "in_proj"), (mha.base_layer.out_proj, "out_proj")]:
+            for adapter in layer.lora_A:
+                for ab in "AB":
+                    params.append((f"{layer_name}.{adapter}.{ab}", getattr(layer, f"lora_{ab}")[adapter].weight))
+
+        def numeric_grad(p):
+            eps = 1e-6
+            grad = torch.zeros_like(p)
+            with torch.no_grad():
+                for i in range(p.numel()):
+                    orig = p.view(-1)[i].item()
+                    p.view(-1)[i] = orig + eps
+                    plus = loss().item()
+                    p.view(-1)[i] = orig - eps
+                    minus = loss().item()
+                    p.view(-1)[i] = orig
+                    grad.view(-1)[i] = (plus - minus) / (2 * eps)
+            return grad
+
+        for name, p in params:
+            assert p.grad is not None, name
+            torch.testing.assert_close(p.grad, numeric_grad(p), rtol=1e-4, atol=1e-6, msg=name)
+
     @pytest.mark.parametrize("merged", [False, True])
     def test_lora_mha_traversal_preserves_parameter_identity(self, merged):
         model = get_peft_model(ModelMha(), LoraConfig(target_modules=["mha"]))
