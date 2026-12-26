@@ -213,3 +213,20 @@ class TestEnableProbabilisticSampling:
         with pytest.raises(TypeError, match="not supported for IA3Model"):
             with enable_probabilistic_sampling(model):
                 pass
+
+
+class TestBayesianLoraConfig:
+    @pytest.mark.parametrize("init_lora_weights", [True, False])
+    def test_lora_bias_raises(self, init_lora_weights):
+        # Bayesian-LoRA freezes lora_A/lora_B and forward() ignores lora_B.bias, while merging still applies it.
+        with pytest.raises(ValueError, match="lora_bias=True is not supported for Bayesian-LoRA"):
+            LoraConfig(
+                target_modules=["lin0"],
+                lora_bias=True,
+                init_lora_weights=init_lora_weights,
+                bayesian_lora_config=BayesianLoraConfig(),
+            )
+
+    def test_lora_bias_false_is_allowed(self):
+        config = LoraConfig(target_modules=["lin0"], lora_bias=False, bayesian_lora_config=BayesianLoraConfig())
+        assert config.bayesian_lora_config is not None
