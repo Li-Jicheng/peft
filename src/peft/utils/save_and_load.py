@@ -418,19 +418,23 @@ def _find_mismatched_keys(
 
     mismatched = []
     state_dict = model.state_dict()
+    named_params = dict(model.named_parameters())
     for key, tensor in peft_model_state_dict.items():
         if key not in state_dict:
             continue
 
-        # see https://github.com/huggingface/transformers/blob/09f9f566de83eef1f13ee83b5a1bbeebde5c80c1/src/transformers/modeling_utils.py#L3858-L3864
+        param = named_params.get(key)
+        # Packed 4-bit weights are stored in a Params4bit tensor, where each storage element holds
+        # `2 * element_size()` 4-bit values, so the unpacked checkpoint tensor has more elements. Restrict
+        # this exemption to actual Params4bit parameters: ordinary floating-point tensors can satisfy the
+        # same shape relationship (e.g. a (out, 2) LoRA B tensor loaded into a (out, 1) target).
         if (
-            state_dict[key].ndim > 0
-            and (state_dict[key].shape[-1] == 1)
-            and (state_dict[key].numel() * 2 == tensor.numel())
+            param is not None
+            and param.__class__.__name__ == "Params4bit"
+            and state_dict[key].ndim > 0
+            and state_dict[key].shape[-1] == 1
+            and param.numel() * param.element_size() * 2 == tensor.numel()
         ):
-            # This skips size mismatches for 4-bit weights. Two 4-bit values share an 8-bit container, causing size
-            # differences. Without matching with module type or parameter type it seems like a practical way to detect
-            # valid 4bit weights.
             continue
 
         if state_dict[key].shape != tensor.shape:

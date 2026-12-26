@@ -5480,6 +5480,61 @@ class TestPeftCustomModel(PeftCommonTester):
 
         assert loaded.base_model.model.norm.modules_to_save["default"].num_batches_tracked.item() == 7
 
+    def test_ignore_mismatched_sizes_rank_2_into_rank_1_lora(self):
+        # Regression test for #4385: a float LoRA B weight of shape (out, 1) must not be mistaken for a packed
+        # 4-bit parameter when the checkpoint contains the incompatible (out, 2) weight.
+        def make(rank):
+            base = nn.Sequential(nn.Linear(10, 20))
+            return get_peft_model(base, LoraConfig(r=rank, target_modules=["0"]))
+
+        target = make(1)
+        checkpoint = get_peft_model_state_dict(make(2))
+
+        with pytest.warns(UserWarning, match="lora_B.default.weight"):
+            incompatible = set_peft_model_state_dict(target, checkpoint, ignore_mismatched_sizes=True)
+
+        assert "base_model.model.0.lora_A.default.weight" in incompatible.missing_keys
+        assert "base_model.model.0.lora_B.default.weight" in incompatible.missing_keys
+
+    @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.bfloat16, torch.float32])
+    def test_find_mismatched_keys_restricts_4bit_exemption(self, storage_dtype):
+        # Keep the packed 4-bit exemption for Params4bit across storage dtypes, but do not apply it to ordinary
+        # floating-point parameters that happen to have the same shape relationship.
+        from peft.utils.save_and_load import _find_mismatched_keys
+
+        class Params4bit(nn.Parameter):
+            pass
+
+        num_bytes = torch.empty((), dtype=storage_dtype).element_size()
+        packed_numel = 8
+        unpacked_numel = packed_numel * 2 * num_bytes
+
+        class DummyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.qweight = Params4bit(torch.zeros((packed_numel, 1), dtype=storage_dtype), requires_grad=False)
+                self.regular = nn.Parameter(torch.zeros((20, 1)))
+
+        model = DummyModel()
+
+        # A genuine packed 4-bit parameter keeps the exemption.
+        _, mismatched = _find_mismatched_keys(
+            model, {"qweight": torch.zeros((unpacked_numel,))}, ignore_mismatched_sizes=True
+        )
+        assert mismatched == []
+
+        # A real size mismatch on the packed parameter is still reported.
+        _, mismatched = _find_mismatched_keys(
+            model, {"qweight": torch.zeros((unpacked_numel + 4,))}, ignore_mismatched_sizes=True
+        )
+        assert [entry[0] for entry in mismatched] == ["qweight"]
+
+        # An ordinary float parameter with the same shape relationship is reported.
+        _, mismatched = _find_mismatched_keys(
+            model, {"regular": torch.zeros((20, 2))}, ignore_mismatched_sizes=True
+        )
+        assert [entry[0] for entry in mismatched] == ["regular"]
+
     @pytest.mark.parametrize(
         "config0",
         [
