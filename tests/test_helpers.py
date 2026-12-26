@@ -22,7 +22,7 @@ from diffusers import StableDiffusionPipeline
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 
-from peft import LoraConfig, PromptTuningConfig, get_peft_model
+from peft import LoraConfig, PromptTuningConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
 from peft.helpers import (
     DoraCaching,
     MontecloraTrainerMixin,
@@ -568,6 +568,43 @@ class TestDoraCaching:
         config = LoraConfig(init_lora_weights=False, use_dora=True, target_modules=["conv0", "conv1"])
         model = ModelConv2D().to(self.device)
         self.check_dora_caching(model, config, inputs)
+
+    def test_dora_cache_invalidated_on_state_dict_load_and_to(self):
+        # see #4394: the cache stores tensors derived from the layer's weights, so loading new weights or moving the
+        # model to another dtype must invalidate it
+        torch.manual_seed(0)
+        inputs = torch.randn(4, 16)
+        config = LoraConfig(target_modules=["0"], r=4, use_dora=True, init_lora_weights=False)
+        model = get_peft_model(nn.Sequential(nn.Linear(16, 24)), config).eval()
+        caches = self.get_caches(model)
+        assert len(caches) == 1
+
+        with torch.no_grad():
+            with DoraCaching():
+                self.get_output(model, inputs)
+            assert caches[0]
+
+            # loading new adapter weights in eval mode must not reuse the old cache
+            state_dict = {k: torch.randn_like(v) for k, v in get_peft_model_state_dict(model).items()}
+            set_peft_model_state_dict(model, state_dict)
+            assert not caches[0]
+            with DoraCaching():
+                cached_result = self.get_output(model, inputs)
+            uncached_result = self.get_output(model, inputs)
+        assert torch.allclose(cached_result, uncached_result, atol=1e-6, rtol=1e-6)
+
+        # moving the model to another dtype must not keep cache entries on the old dtype
+        with torch.no_grad(), DoraCaching():
+            self.get_output(model, inputs)
+        assert caches[0]
+        model.to(torch.bfloat16)
+        assert not caches[0]
+        inputs = inputs.to(torch.bfloat16)
+        with torch.no_grad():
+            with DoraCaching():
+                cached_result = self.get_output(model, inputs)
+            uncached_result = self.get_output(model, inputs)
+        assert torch.allclose(cached_result, uncached_result, atol=1e-2, rtol=1e-2)
 
     def check_dora_caching(self, model, config, inputs):
         atol, rtol = 1e-6, 1e-6
