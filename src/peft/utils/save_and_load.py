@@ -147,16 +147,26 @@ def _filter_state_dict_for_adapter_name(
     tensors when an unwanted adapter's *name* happens to equal a base-model module path segment (e.g. an adapter called
     "mlp"). Keys outside any tuner prefix are kept unless they end with an unwanted adapter name; auxiliary modules
     such as `modules_to_save` are resolved per adapter downstream.
+
+    The suffix check only applies to entries that are not parameters or buffers: the last segment of such a key is the
+    parameter/buffer name (e.g. `.weight` or `.bias`), which is not an adapter name even when a sibling adapter happens
+    to use the same string. The positional check covers the adapter-keyed parameter entries.
     """
     # avoid circular import
     from peft.tuners.tuners_utils import _get_tuner_state_dict_key_prefixes
 
     prefixes = _get_tuner_state_dict_key_prefixes(model)
     unwanted = set(unwanted_adapter_names)
+    parameter_and_buffer_keys = {
+        remove_torch_wrapper_names(name) for name, _ in model.named_parameters()
+    }
+    parameter_and_buffer_keys.update(remove_torch_wrapper_names(name) for name, _ in model.named_buffers())
 
     filtered_state_dict = {}
     for key, value in state_dict.items():
-        if any(key.endswith(f".{adapter_name}") for adapter_name in unwanted):
+        if key not in parameter_and_buffer_keys and any(
+            key.endswith(f".{adapter_name}") for adapter_name in unwanted
+        ):
             continue
 
         keep = True

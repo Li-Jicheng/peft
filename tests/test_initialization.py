@@ -8330,6 +8330,53 @@ class TestAdapterNameCollisionFiltering:
             weight = model.get_submodule(module_name)["lora_A"].weight
             assert torch.equal(lora_a_state_dict[key], weight)
 
+    @pytest.mark.parametrize("other_name", ["weight", "bias"])
+    def test_parameter_name_collision_keeps_selected_tensors(self, mlp_net, other_name):
+        # Bug-fix test for https://github.com/huggingface/peft/issues/4401: the last segment of a
+        # parameter key is the parameter name (`.weight`/`.bias`), not an adapter name. A sibling
+        # adapter named after that parameter must not remove the selected adapter's tensors.
+        torch.manual_seed(0)
+        config = {
+            "r": 4,
+            "lora_alpha": 8,
+            "target_modules": ["lin0"],
+            "lora_dropout": 0.0,
+            "init_lora_weights": False,
+            "modules_to_save": ["mlp"],
+        }
+        model = get_peft_model(mlp_net, LoraConfig(**config))
+        model.add_adapter(other_name, LoraConfig(**config))
+
+        state_dict = get_peft_model_state_dict(model, adapter_name="default")
+        assert set(state_dict) == {
+            "base_model.model.lin0.lora_A.weight",
+            "base_model.model.lin0.lora_B.weight",
+            "base_model.model.mlp.weight",
+            "base_model.model.mlp.bias",
+        }
+
+    def test_oft_parameter_name_collision_keeps_selected_tensors(self, mlp_net):
+        # OFT stores its rotation matrix as `.oft_R.weight`, so it used to be dropped as well.
+        torch.manual_seed(0)
+        config = {"target_modules": ["lin0"], "oft_block_size": 8}
+        model = get_peft_model(mlp_net, OFTConfig(**config))
+        model.add_adapter("weight", OFTConfig(**config))
+
+        state_dict = get_peft_model_state_dict(model, adapter_name="default")
+        assert set(state_dict) == {"base_model.model.lin0.oft_R.weight"}
+
+    def test_ia3_modules_to_save_with_colliding_name(self, mlp_net):
+        # IA3 stores `ia3_l` without a parameter suffix, but its modules_to_save entries end in
+        # `.weight`/`.bias` and used to raise the reported KeyError.
+        torch.manual_seed(0)
+        config = {"target_modules": ["lin0"], "feedforward_modules": ["lin0"], "modules_to_save": ["mlp"]}
+        model = get_peft_model(mlp_net, IA3Config(**config))
+        model.add_adapter("weight", IA3Config(**config))
+
+        state_dict = get_peft_model_state_dict(model, adapter_name="default")
+        assert "base_model.model.lin0.ia3_l" in state_dict
+        assert {"base_model.model.mlp.weight", "base_model.model.mlp.bias"} <= set(state_dict)
+
 
 class TestActivationSteeringInitialization:
     @pytest.fixture
