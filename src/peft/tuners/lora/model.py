@@ -867,6 +867,8 @@ class LoraModel(BaseTuner):
                 )
             if self.peft_config[adapter].use_dora:
                 raise ValueError(f"add_weighted_adapter does not support DoRA (problematic adapter '{adapter}')")
+            if self.peft_config[adapter].use_bdlora is not None:
+                raise ValueError(f"add_weighted_adapter does not support BD-LoRA (problematic adapter '{adapter}')")
             if self.peft_config[adapter].kasa_config is not None:
                 raise ValueError(f"add_weighted_adapter does not support KaSA (problematic adapter '{adapter}')")
             if self.peft_config[adapter].bayesian_lora_config is not None:

@@ -238,3 +238,34 @@ class TestBdLora:
 
         # BD-LoRA must reduce trainable adapter parameters vs vanilla LoRA
         assert bd_adapter_params < vanilla_adapter_params
+
+    @pytest.mark.parametrize("combination_type", ["svd", "cat"])
+    def test_bdlora_add_weighted_adapter_raises(self, combination_type):
+        # See #4403. BD-LoRA packs the factors as block-diagonal matrices, so their rank dimension does
+        # not have the layout that add_weighted_adapter assumes for any combination type.
+        torch.manual_seed(0)
+        config = LoraConfig(
+            target_modules=["lin0"],
+            r=4,
+            init_lora_weights=False,
+            use_bdlora=BdLoraConfig(target_modules_bd_a=["lin0"], nblocks=2, match_strict=True),
+        )
+        peft_model = get_peft_model(TinyMLP(), config, adapter_name="source")
+        peft_model.add_adapter("other", config)
+
+        msg = "add_weighted_adapter does not support BD-LoRA"
+        with pytest.raises(ValueError, match=msg):
+            peft_model.add_weighted_adapter(
+                ["source", "other"], [0.5, 0.5], adapter_name="combined", combination_type=combination_type
+            )
+
+    def test_bdlora_lora_bias_raises(self):
+        # See #4403. BlockDiagonalLinear has no bias parameter, so merging a lora_bias term into the
+        # base layer would fail later; reject the configuration up front.
+        with pytest.raises(ValueError, match="lora_bias=True is not supported for BD-LoRA"):
+            LoraConfig(
+                target_modules=["lin0"],
+                r=4,
+                lora_bias=True,
+                use_bdlora=BdLoraConfig(target_modules_bd_a=["lin0"], nblocks=2, match_strict=True),
+            )
