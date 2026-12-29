@@ -1186,23 +1186,31 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
         if self.peft_config[adapter_name].is_prompt_learning:
             # The state of prompt learning methods lives on the PeftModel itself, so deletion cannot be delegated to
             # self.base_model, which is the base model and not a tuner.
+            was_active = adapter_name in self.active_adapters
             del self.peft_config[adapter_name]
             del self.prompt_encoder[adapter_name]
             del self.prompt_tokens[adapter_name]
             remaining_adapters = list(self.peft_config)
-            _delete_auxiliary_adapter(
-                self.base_model, adapter_name=adapter_name, new_active_adapters=remaining_adapters or None
-            )
-            if adapter_name in self.active_adapters:
+            if was_active:
                 if not remaining_adapters:
-                    self.active_adapter = []
+                    new_active_adapter = None
                 else:
                     new_active_adapter = remaining_adapters[0]
                     warnings.warn(
                         f"Adapter {adapter_name} was active which is now deleted. Setting active adapter to "
                         f"{new_active_adapter}."
                     )
-                    self.active_adapter = new_active_adapter
+            else:
+                # Deleting an inactive adapter must keep the current active adapter.
+                new_active_adapter = self.active_adapters[0] if self.active_adapters else None
+            # Auxiliary wrappers such as ModulesToSaveWrapper and TrainableTokensWrapper support at most one active
+            # adapter, so pass only the selected adapter instead of all remaining adapters.
+            new_active_adapters = [new_active_adapter] if new_active_adapter is not None else None
+            _delete_auxiliary_adapter(
+                self.base_model, adapter_name=adapter_name, new_active_adapters=new_active_adapters
+            )
+            if was_active:
+                self.active_adapter = new_active_adapter if new_active_adapter is not None else []
             return
 
         self.base_model.delete_adapter(adapter_name=adapter_name)

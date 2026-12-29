@@ -15,7 +15,7 @@ import inspect
 
 import pytest
 import torch
-from transformers import AutoModelForSequenceClassification
+from transformers import AutoModelForSequenceClassification, BertConfig, BertForSequenceClassification
 
 from peft import (
     AdaLoraConfig,
@@ -35,6 +35,7 @@ from peft import (
     LilyConfig,
     LoraConfig,
     MissConfig,
+    MultitaskPromptTuningConfig,
     OFTConfig,
     PacaConfig,
     PeanutConfig,
@@ -610,3 +611,68 @@ class TestSequenceClassificationModels(PeftCommonTester):
             output_without = model(**inputs)
             output_with = model(**inputs, token_type_ids=torch.zeros_like(inputs["input_ids"]))
         assert torch.allclose(output_without.logits, output_with.logits, atol=1e-6, rtol=1e-6)
+
+
+class TestPromptLearningDeleteAdapter:
+    @staticmethod
+    def _make_model(config_cls, config_kwargs):
+        base_model = BertForSequenceClassification(
+            BertConfig(
+                vocab_size=20,
+                hidden_size=8,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                intermediate_size=16,
+            )
+        )
+        config = config_cls(task_type="SEQ_CLS", num_virtual_tokens=2, **config_kwargs)
+        model = get_peft_model(base_model, config)
+        model.add_adapter("second", config_cls(task_type="SEQ_CLS", num_virtual_tokens=2, **config_kwargs))
+        model.add_adapter("third", config_cls(task_type="SEQ_CLS", num_virtual_tokens=2, **config_kwargs))
+        model.eval()
+        return base_model, model
+
+    @pytest.mark.parametrize(
+        "config_cls,config_kwargs",
+        [
+            (PromptTuningConfig, {}),
+            (PromptEncoderConfig, {"encoder_hidden_size": 16}),
+            (PrefixTuningConfig, {}),
+            (MultitaskPromptTuningConfig, {}),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "initial_active,adapter_to_delete,expected_active",
+        [
+            ("default", "default", "second"),
+            ("default", "second", "default"),
+            ("third", "default", "third"),
+        ],
+    )
+    def test_delete_adapter_with_three_adapters(
+        self, config_cls, config_kwargs, initial_active, adapter_to_delete, expected_active
+    ):
+        # Deleting an adapter with three prompt-learning adapters used to fail in the auxiliary wrapper because all
+        # remaining adapter names were passed, leaving the prompt state and the task head out of sync.
+        base_model, model = self._make_model(config_cls, config_kwargs)
+        if initial_active != "default":
+            model.set_adapter(initial_active)
+
+        model.delete_adapter(adapter_to_delete)
+
+        expected_remaining = ["default", "second", "third"]
+        expected_remaining.remove(adapter_to_delete)
+        assert list(model.peft_config) == expected_remaining
+        assert model.active_adapters == [expected_active]
+        assert adapter_to_delete not in model.prompt_tokens
+        assert adapter_to_delete not in model.prompt_encoder
+
+        classifier = base_model.classifier
+        assert isinstance(classifier, ModulesToSaveWrapper)
+        assert list(classifier.modules_to_save) == expected_remaining
+        assert classifier.active_adapters == [expected_active]
+
+        forward_kwargs = {"task_ids": torch.tensor([0])} if config_cls is MultitaskPromptTuningConfig else {}
+        with torch.no_grad():
+            logits = model(input_ids=torch.tensor([[1, 2]]), **forward_kwargs).logits
+        assert logits.shape == (1, 2)
