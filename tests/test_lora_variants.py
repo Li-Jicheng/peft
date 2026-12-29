@@ -21,7 +21,7 @@ from torch import nn
 from transformers import AutoModelForCausalLM
 from transformers.pytorch_utils import Conv1D
 
-from peft import KasaConfig, LoraConfig, TaskType, get_peft_model
+from peft import BayesianLoraConfig, KasaConfig, LoraConfig, TaskType, get_peft_model
 from peft.tuners.lora.layer import Conv1d as LoraConv1d
 from peft.tuners.lora.layer import Conv2d as LoraConv2d
 from peft.tuners.lora.layer import Embedding as LoraEmbedding
@@ -625,3 +625,43 @@ class TestKasaRegularization:
             if isinstance(module, LoraLinear):
                 assert module.lora_diag["default"].grad is not None
                 assert module.lora_A["default"].weight.grad is not None
+
+
+class TestGetDeltaWeight:
+    """get_delta_weight() must match the delta that merge_adapter() applies for LoRA variants."""
+
+    @pytest.mark.parametrize(
+        "variant_kwargs",
+        [
+            {"bayesian_lora_config": BayesianLoraConfig()},
+            {
+                "bayesian_lora_config": BayesianLoraConfig(
+                    use_flow=True, num_flow_layers=2, flow_hidden_features=16
+                )
+            },
+            {"kasa_config": KasaConfig()},
+        ],
+        ids=["bayesian-lora", "bayesian-lora-flow", "kasa"],
+    )
+    def test_get_delta_weight_matches_merge(self, variant_kwargs):
+        torch.manual_seed(0)
+        base = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 8)).eval()
+        config = LoraConfig(target_modules=["0"], r=4, lora_alpha=8, **variant_kwargs)
+        model = get_peft_model(base, config).eval()
+        # Move the trainable adapter parameters away from their initial values so that the delta is non-zero.
+        with torch.no_grad():
+            for param in model.parameters():
+                if param.requires_grad and param.is_floating_point():
+                    param.add_(torch.randn_like(param) * 0.1)
+
+        layer = model.base_model.model[0]
+        weight_before = layer.base_layer.weight.detach().clone()
+        delta = layer.get_delta_weight("default").detach()
+        model.merge_adapter()
+        merged_delta = layer.base_layer.weight.detach() - weight_before
+        model.unmerge_adapter()
+
+        assert delta.norm() > 0
+        assert torch.allclose(delta, merged_delta, atol=1e-5, rtol=1e-4)
+        # get_additive_delta() is built on get_delta_weight() and must agree as well.
+        assert torch.allclose(layer.get_additive_delta("default").detach(), merged_delta, atol=1e-5, rtol=1e-4)

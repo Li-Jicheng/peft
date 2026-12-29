@@ -1502,7 +1502,7 @@ class KasaLinearVariant(LoraVariant):
             KasaLinearVariant._truncate_base_weight(module, r)
 
     @staticmethod
-    def _get_delta_weight(module: Linear, adapter: str) -> torch.Tensor:
+    def get_delta_weight(module: Linear, adapter: str) -> torch.Tensor:
         """Compute ΔW = scaling * B @ diag(lora_diag) @ A (transposed for fan_in_fan_out)."""
         device = module.lora_B[adapter].weight.device
         dtype = module.lora_B[adapter].weight.dtype
@@ -1534,7 +1534,7 @@ class KasaLinearVariant(LoraVariant):
             # delta is merged into the truncated weight.
             orig_weight = module.get_base_layer().weight.data.clone()
         orig_dtype = orig_weight.dtype
-        delta_weight = KasaLinearVariant._get_delta_weight(module, active_adapter)
+        delta_weight = KasaLinearVariant.get_delta_weight(module, active_adapter)
         return orig_weight + delta_weight.to(orig_dtype)
 
     @staticmethod
@@ -1542,13 +1542,13 @@ class KasaLinearVariant(LoraVariant):
         # `orig_weight` is the live base weight Parameter, so it reflects the truncation if one just ran.
         KasaLinearVariant._apply_deferred_truncation(module, active_adapter)
         orig_dtype = orig_weight.dtype
-        delta_weight = KasaLinearVariant._get_delta_weight(module, active_adapter)
+        delta_weight = KasaLinearVariant.get_delta_weight(module, active_adapter)
         orig_weight.data += delta_weight.to(orig_dtype)
 
     @staticmethod
     def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
         orig_dtype = orig_weight.dtype
-        delta_weight = KasaLinearVariant._get_delta_weight(module, active_adapter)
+        delta_weight = KasaLinearVariant.get_delta_weight(module, active_adapter)
         return orig_weight - delta_weight.to(orig_dtype)
 
     @staticmethod
@@ -1662,24 +1662,24 @@ class BayesianLoraLinearVariant(LoraVariant):
 
     @staticmethod
     @torch.no_grad()
-    def _get_delta_weight(module: Linear, active_adapter: str) -> torch.Tensor:
+    def get_delta_weight(module: Linear, active_adapter: str) -> torch.Tensor:
         weight_A = module.lora_bayesian_A[active_adapter](sample=False)
         weight_B = module.lora_bayesian_B[active_adapter](sample=False)
         return transpose(weight_B @ weight_A, module.fan_in_fan_out) * module.scaling[active_adapter]
 
     @staticmethod
     def merge_safe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
-        delta_weight = BayesianLoraLinearVariant._get_delta_weight(module, active_adapter)
+        delta_weight = BayesianLoraLinearVariant.get_delta_weight(module, active_adapter)
         return orig_weight + delta_weight.to(orig_weight.dtype)
 
     @staticmethod
     def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
-        delta_weight = BayesianLoraLinearVariant._get_delta_weight(module, active_adapter)
+        delta_weight = BayesianLoraLinearVariant.get_delta_weight(module, active_adapter)
         orig_weight.data += delta_weight.to(orig_weight.dtype)
 
     @staticmethod
     def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
-        delta_weight = BayesianLoraLinearVariant._get_delta_weight(module, active_adapter)
+        delta_weight = BayesianLoraLinearVariant.get_delta_weight(module, active_adapter)
         return orig_weight - delta_weight.to(orig_weight.dtype)
 
     @staticmethod

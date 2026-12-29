@@ -98,6 +98,16 @@ class LoraVariant:
         """Remove the adapter weights from the original weights, then return them"""
 
     @staticmethod
+    def get_delta_weight(module: LoraLayer, active_adapter: str) -> Optional[torch.Tensor]:
+        """
+        Return the delta weight for `active_adapter` if it differs from the vanilla `B @ A * scaling`, else None.
+
+        Variants whose trainable update is not the vanilla LoRA factors must override this so that
+        `module.get_delta_weight(adapter)` agrees with what merging applies.
+        """
+        return None
+
+    @staticmethod
     def forward(
         module: LoraLayer,
         active_adapter: str,
@@ -1225,6 +1235,12 @@ class Linear(nn.Module, LoraLayer):
             adapter (str):
                 The name of the adapter for which the delta weight should be computed.
         """
+        variant = self.lora_variant.get(adapter)
+        if variant is not None:
+            delta_weight = variant.get_delta_weight(self, adapter)
+            if delta_weight is not None:
+                return delta_weight
+
         device = self.lora_B[adapter].weight.device
         dtype = self.lora_B[adapter].weight.dtype
 
